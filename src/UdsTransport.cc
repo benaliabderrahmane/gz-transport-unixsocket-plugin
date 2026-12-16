@@ -14,8 +14,10 @@
 
 #include "UdsTransport.hh"
 
+#include <linux/sockios.h>
 #include <poll.h>
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -42,7 +44,7 @@ namespace gz_unixsocket
 {
 namespace
 {
-// WireHeader::msg_type, with SHM_PAYLOAD_FLAG if the frame is not inline.
+// First byte of a datagram. The frame follows, or is in a memfd.
 constexpr uint8_t kTopicMsg = 0;
 constexpr uint8_t kRequest = 1;
 constexpr uint8_t kResponse = 2;
@@ -50,10 +52,16 @@ constexpr uint8_t kResponse = 2;
 // Type of a subscriber that takes every type.
 const char kGenericType[] = "google.protobuf.Message";
 
-// shortcut: a fixed time, so a subscriber that is stuck for longer loses the
-// last large messages of a removed publisher. Needs an acknowledgement to do
-// better.
-constexpr std::chrono::seconds kOldRingLife{5};
+// Larger frames travel in a memfd.
+constexpr std::size_t kMaxInline = 64 * 1024;
+
+// Messages of topics that wait for a process, as ZeroMQ does by default.
+constexpr std::size_t kMaxWaiting = 1000;
+
+// Send no memfd to a process with this much to read, which is about 80
+// datagrams. Linux limits the file descriptors on their way per user, with all
+// the programs together.
+constexpr int kMaxUnread = 64 * 1024;
 
 /// \brief Start a frame: u16 field count, then each field as u16 length and
 /// bytes. The protobuf message comes after it.
@@ -101,14 +109,6 @@ bool DecodePrefix(std::string_view &_frame, std::string *_fields,
   return true;
 }
 
-rmw_uds::WireHeader MakeHeader(uint8_t _kind, std::size_t _size)
-{
-  rmw_uds::WireHeader hdr = {};
-  hdr.msg_type = _kind;
-  hdr.payload_size = static_cast<uint32_t>(_size);
-  return hdr;
-}
-
 /// \brief The process that owns a socket, from its path
 /// (".../<prefix>_<pid>_<id>.sock", see rmw_uds::make_socket_path).
 std::string ProcessOf(const std::string &_path)
@@ -117,41 +117,72 @@ std::string ProcessOf(const std::string &_path)
   return _path.substr(begin, _path.rfind('_') - begin);
 }
 
-/// \brief Send a datagram, with a file descriptor if _memfd is not -1.
-/// \return 0 or the errno.
-int Send(const UdsDest &_dest, struct iovec *_iov, std::size_t _iovCnt,
-  int _memfd = -1)
+sockaddr_un MakeAddr(const std::string &_path)
 {
+  sockaddr_un addr = {};
+  addr.sun_family = AF_UNIX;
+  _path.copy(addr.sun_path, sizeof(addr.sun_path) - 1);
+  return addr;
+}
+
+/// \return Null if there is no memory or file descriptor for a new buffer.
+std::shared_ptr<UdsBuffer> MakeBuffer(std::size_t _size)
+{
+  const int fd = memfd_create("gz-transport", MFD_CLOEXEC);
+  const std::size_t size = sizeof(UdsBuffer::Header) + _size;
+  const bool ok = fd >= 0 && ftruncate(fd, static_cast<off_t>(size)) == 0;
+  auto buffer = std::make_shared<UdsBuffer>(fd);
+  return ok && buffer->header ? buffer : nullptr;
+}
+
+/// \brief Try to send a message.
+/// \return 0 or the errno.
+int TrySend(int _from, UdsMsg &_msg)
+{
+  struct iovec iov[2] = {{&_msg.kind, sizeof(_msg.kind)}, {}};
   msghdr m = {};
-  m.msg_name = const_cast<sockaddr_un *>(&_dest.addr);
-  m.msg_namelen = sizeof(_dest.addr);
-  m.msg_iov = _iov;
-  m.msg_iovlen = _iovCnt;
-  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(_memfd))] = {};
-  if (_memfd >= 0)
+  m.msg_name = &_msg.addr;
+  m.msg_namelen = sizeof(_msg.addr);
+  m.msg_iov = iov;
+  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+  if (!_msg.buffer && _msg.frame->size() <= kMaxInline)
   {
+    iov[1] = {const_cast<char *>(_msg.frame->data()), _msg.frame->size()};
+    m.msg_iovlen = 2;
+  }
+  else
+  {
+    int unread = 0;
+    if (ioctl(_from, SIOCOUTQ, &unread) == 0 && unread > kMaxUnread)
+      return EAGAIN;
+    if (!_msg.buffer)
+    {
+      _msg.buffer = MakeBuffer(_msg.frame->size());
+      if (!_msg.buffer)
+        return ENOBUFS;
+      _msg.buffer->header->size = _msg.frame->size();
+      _msg.frame->copy(_msg.buffer->Data(), _msg.frame->size());
+    }
+    m.msg_iovlen = 1;
     m.msg_control = control;
     m.msg_controllen = sizeof(control);
     cmsghdr *c = CMSG_FIRSTHDR(&m);
     c->cmsg_level = SOL_SOCKET;
     c->cmsg_type = SCM_RIGHTS;
-    c->cmsg_len = CMSG_LEN(sizeof(_memfd));
-    std::memcpy(CMSG_DATA(c), &_memfd, sizeof(_memfd));
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    std::memcpy(CMSG_DATA(c), &_msg.buffer->fd, sizeof(int));
+    ++_msg.buffer->header->readers;
   }
-  while (sendmsg(_dest.from->fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT) < 0)
+  while (sendmsg(_from, &m, MSG_NOSIGNAL | MSG_DONTWAIT) < 0)
   {
-    if (errno != EINTR)
-      return errno;
+    const int err = errno;
+    if (err == EINTR)
+      continue;
+    if (_msg.buffer)
+      --_msg.buffer->header->readers;
+    return err;
   }
   return 0;
-}
-
-int Send(const UdsServiceMsg &_msg)
-{
-  struct iovec iov[2] = {
-    {const_cast<rmw_uds::WireHeader *>(&_msg.hdr), sizeof(_msg.hdr)},
-    {const_cast<char *>(_msg.frame.data()), _msg.frame.size()}};
-  return Send(_msg.dest, iov, 2, _msg.memfd ? _msg.memfd->fd : -1);
 }
 
 /// \brief True if the receiver is gone. Not worth a message: the next graph
@@ -165,63 +196,6 @@ bool IsGone(int _err)
 bool IsFull(int _err)
 {
   return _err == EAGAIN || _err == ENOBUFS || _err == ETOOMANYREFS;
-}
-
-void SendToAll(const std::vector<UdsDest> &_dests, struct iovec *_iov,
-  std::size_t _iovCnt)
-{
-  for (const auto &dest : _dests)
-  {
-    const int err = Send(dest, _iov, _iovCnt);
-    if (err && !IsGone(err))
-    {
-      RMW_UDS_LOG_WARN_THROTTLE(1000, "send to '%s' failed: %s",
-        dest.addr.sun_path, std::strerror(err));
-    }
-  }
-}
-
-/// \brief Put a frame in a new memfd.
-/// \return Null if there is no memory for it.
-std::shared_ptr<UdsFd> MakeMemfd(const std::string &_frame)
-{
-  auto memfd =
-    std::make_shared<UdsFd>(memfd_create("gz-transport", MFD_CLOEXEC));
-  const ssize_t size = static_cast<ssize_t>(_frame.size());
-  if (memfd->fd < 0 || write(memfd->fd, _frame.data(), _frame.size()) != size)
-    return nullptr;
-  return memfd;
-}
-
-bool ReadMemfd(int _fd, std::vector<uint8_t> &_out)
-{
-  struct stat st;
-  if (_fd < 0 || fstat(_fd, &st) != 0)
-    return false;
-  _out.resize(static_cast<std::size_t>(st.st_size));
-  return pread(_fd, _out.data(), _out.size(), 0) == st.st_size;
-}
-
-/// \brief Get the file descriptor that comes with the next datagram, which
-/// stays in the queue for rmw_uds::recv_from.
-/// \return The file descriptor or -1.
-int PeekMemfd(int _socket)
-{
-  char byte;
-  struct iovec iov = {&byte, 1};
-  int fd = -1;
-  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(fd))];
-  msghdr m = {};
-  m.msg_iov = &iov;
-  m.msg_iovlen = 1;
-  m.msg_control = control;
-  m.msg_controllen = sizeof(control);
-  if (recvmsg(_socket, &m, MSG_PEEK | MSG_DONTWAIT | MSG_CMSG_CLOEXEC) < 0)
-    return -1;
-  const cmsghdr *c = CMSG_FIRSTHDR(&m);
-  if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
-    std::memcpy(&fd, CMSG_DATA(c), sizeof(fd));
-  return fd;
 }
 
 /// \brief Keep other users out of the registry and of the socket folder.
@@ -244,6 +218,31 @@ bool MakePrivate(int _registry, const std::string &_dir)
     chmod(_dir.c_str(), 0700) == 0;
 }
 }  // namespace
+
+//////////////////////////////////////////////////
+UdsBuffer::UdsBuffer(int _memfd) : UdsFd(_memfd)
+{
+  struct stat st;
+  if (fstat(_memfd, &st) != 0 ||
+      st.st_size < static_cast<off_t>(sizeof(Header)))
+  {
+    return;
+  }
+  const std::size_t size = static_cast<std::size_t>(st.st_size);
+  void *memory = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+    MAP_SHARED | MAP_POPULATE, _memfd, 0);
+  if (memory == MAP_FAILED)
+    return;
+  this->header = static_cast<Header *>(memory);
+  this->capacity = size - sizeof(Header);
+}
+
+//////////////////////////////////////////////////
+UdsBuffer::~UdsBuffer()
+{
+  if (this->header)
+    munmap(this->header, sizeof(Header) + this->capacity);
+}
 
 //////////////////////////////////////////////////
 bool UdsTransport::Init(const std::string &_processUuid, TransportHost &_host)
@@ -278,7 +277,6 @@ bool UdsTransport::Init(const std::string &_processUuid, TransportHost &_host)
   this->reg = rmw_uds::registry_header(registry);
   rmw_uds::registry_cleanup_stale(this->reg);
   rmw_uds::cleanup_orphan_socket_files(this->domain);
-  rmw_uds::shm_cleanup_orphan_segments(this->domain);
 
   this->epollFd = epoll_create1(EPOLL_CLOEXEC);
   if (this->epollFd < 0)
@@ -391,7 +389,6 @@ UdsTransport::EndpointPtr UdsTransport::AddEndpoint(const char *_prefix,
     return nullptr;
   ep->path = path;
   ep->id = this->nextId++;
-  ep->service = _kind != rmw_uds::ENTRY_SUBSCRIPTION;
   epoll_event ev = {};
   ev.events = EPOLLIN;
   ev.data.u64 = ep->id;
@@ -441,25 +438,16 @@ UdsPublisher::~UdsPublisher()
     return;
   std::lock_guard<std::mutex> lk(this->transport.epMutex);
   this->transport.ReleaseSlot(this->slot);
-  if (this->ring.base)
-  {
-    this->transport.oldRings.emplace_back(
-      std::chrono::steady_clock::now(), this->ring);
-  }
 }
 
 //////////////////////////////////////////////////
 UdsDest UdsTransport::MakeDest(const std::string &_path)
 {
-  UdsDest dest = {};
-  dest.addr.sun_family = AF_UNIX;
-  _path.copy(dest.addr.sun_path, sizeof(dest.addr.sun_path) - 1);
-  std::lock_guard<std::mutex> lk(this->sendersMutex);
-  auto &from = this->senders[ProcessOf(_path)];
-  if (!from)
-    from = std::make_shared<UdsFd>(rmw_uds::create_send_socket());
-  dest.from = from;
-  return dest;
+  std::lock_guard<std::mutex> lk(this->peersMutex);
+  auto &peer = this->peers[ProcessOf(_path)];
+  if (!peer)
+    peer = std::make_shared<UdsPeer>(rmw_uds::create_send_socket());
+  return {MakeAddr(_path), peer};
 }
 
 //////////////////////////////////////////////////
@@ -489,45 +477,53 @@ void UdsTransport::RefreshDests(UdsPublisher &_pub, const std::string &_type)
 }
 
 //////////////////////////////////////////////////
+std::shared_ptr<UdsBuffer> UdsPublisher::FreeBuffer(std::size_t _size)
+{
+  for (const auto &buffer : this->buffers)
+  {
+    if (buffer && buffer->capacity >= _size && buffer->header->readers == 0)
+      return buffer;
+  }
+  // The receivers keep the memory of the one that this replaces.
+  auto &buffer = this->buffers[this->nextBuffer++ % this->buffers.size()];
+  buffer = MakeBuffer(_size);
+  return buffer;
+}
+
+//////////////////////////////////////////////////
 bool UdsPublisher::Publish(const std::string &_type, std::size_t _size,
   const std::function<bool(char *)> &_write)
 {
-  std::string frame = EncodePrefix({this->topic, _type});
-  const std::size_t prefixSize = frame.size();
-  const std::size_t frameSize = prefixSize + _size;
+  const std::string prefix = EncodePrefix({this->topic, _type});
+  const std::size_t size = prefix.size() + _size;
   std::lock_guard<std::mutex> lk(this->mutex);
 
-  uint8_t *record = nullptr;
-  if (frameSize >= rmw_uds::SHM_PAYLOAD_THRESHOLD)
+  UdsMsg msg{{}, kTopicMsg, nullptr, nullptr};
+  char *data;
+  if (size > kMaxInline)
   {
-    record = rmw_uds::shm_stage_reserve(
-      this->ring, this->transport.domain, frameSize);
+    msg.buffer = this->FreeBuffer(size);
+    if (!msg.buffer)
+      return false;
+    msg.buffer->header->size = size;
+    data = msg.buffer->Data();
   }
-  if (record)
+  else
   {
-    std::memcpy(record, frame.data(), prefixSize);
-    if (!_write(reinterpret_cast<char *>(record + prefixSize)))
-    {
-      rmw_uds::shm_stage_abort(this->ring);
-      return false;
-    }
-    rmw_uds::ShmPayloadDescriptor desc;
-    if (!rmw_uds::shm_stage_commit(this->ring, frameSize, desc))
-      return false;
-    this->transport.RefreshDests(*this, _type);
-    auto hdr = MakeHeader(kTopicMsg | rmw_uds::SHM_PAYLOAD_FLAG, sizeof(desc));
-    struct iovec iov[2] = {{&hdr, sizeof(hdr)}, {&desc, sizeof(desc)}};
-    SendToAll(this->dests, iov, 2);
-    return true;
+    auto frame = std::make_shared<std::string>(size, '\0');
+    data = frame->data();
+    msg.frame = std::move(frame);
   }
-
-  frame.resize(frameSize);
-  if (!_write(frame.data() + prefixSize))
+  prefix.copy(data, prefix.size());
+  if (!_write(data + prefix.size()))
     return false;
+
   this->transport.RefreshDests(*this, _type);
-  auto hdr = MakeHeader(kTopicMsg, frameSize);
-  struct iovec iov[2] = {{&hdr, sizeof(hdr)}, {frame.data(), frameSize}};
-  SendToAll(this->dests, iov, 2);
+  for (const auto &dest : this->dests)
+  {
+    msg.addr = dest.addr;
+    this->transport.Send(*dest.peer, msg);
+  }
   return true;
 }
 
@@ -617,70 +613,75 @@ bool UdsTransport::SendRequest(const TransportRequest &_request)
 bool UdsTransport::SendService(const std::string &_path, uint8_t _kind,
   std::string _frame)
 {
-  UdsServiceMsg msg;
-  msg.dest = this->MakeDest(_path);
-  if (_frame.size() >= rmw_uds::SHM_PAYLOAD_THRESHOLD)
-    msg.memfd = MakeMemfd(_frame);
-  if (msg.memfd)
-    _kind |= rmw_uds::SHM_PAYLOAD_FLAG;
-  else
-    msg.frame = std::move(_frame);
-  msg.hdr = MakeHeader(_kind, msg.frame.size());
+  const UdsDest dest = this->MakeDest(_path);
+  UdsMsg msg{dest.addr, _kind,
+    std::make_shared<std::string>(std::move(_frame)), nullptr};
+  return this->Send(*dest.peer, msg);
+}
 
-  std::lock_guard<std::mutex> lk(this->waitingMutex);
-  // Behind the ones that already wait for this receiver.
-  const bool wait = std::any_of(this->waiting.begin(), this->waiting.end(),
-    [&_path](const UdsServiceMsg &_m)
-    {
-      return _path == _m.dest.addr.sun_path;
-    });
-  const int err = wait ? EAGAIN : Send(msg);
+//////////////////////////////////////////////////
+bool UdsTransport::Send(UdsPeer &_peer, UdsMsg &_msg)
+{
+  std::lock_guard<std::mutex> lk(_peer.mutex);
+  // Behind what already waits.
+  const int err = _peer.waiting.empty() ? TrySend(_peer.fd, _msg) : EAGAIN;
   if (!err)
     return true;
   if (IsGone(err))
     return false;
-  if (!IsFull(err))
+  // Requests and responses are never lost.
+  if (!IsFull(err) ||
+      (_msg.kind == kTopicMsg && _peer.waiting.size() >= kMaxWaiting))
   {
-    RMW_UDS_LOG_WARN_THROTTLE(1000, "service send to '%s' failed: %s",
-      _path.c_str(), std::strerror(err));
+    RMW_UDS_LOG_WARN_THROTTLE(1000, "message to '%s' lost: %s",
+      _msg.addr.sun_path, std::strerror(err));
     return false;
   }
-  this->waiting.push_back(std::move(msg));
-  // Wake up WatchLoop.
-  char byte = 0;
-  struct iovec iov = {&byte, 1};
-  Send(this->MakeDest(this->doorbell->path), &iov, 1);
+  // Without the buffer: each one needs a file descriptor.
+  if (!_msg.frame)
+  {
+    _msg.frame = std::make_shared<std::string>(
+      _msg.buffer->Data(), _msg.buffer->header->size);
+  }
+  _peer.waiting.push_back({_msg.addr, _msg.kind, _msg.frame, nullptr});
+  if (_peer.waiting.size() == 1)
+  {
+    // Wake up WatchLoop.
+    const sockaddr_un bell = MakeAddr(this->doorbell->path);
+    sendto(this->doorbell->fd, "", 1, MSG_NOSIGNAL | MSG_DONTWAIT,
+      reinterpret_cast<const sockaddr *>(&bell), sizeof(bell));
+  }
   return true;
 }
 
 //////////////////////////////////////////////////
 bool UdsTransport::SendWaiting()
 {
-  std::lock_guard<std::mutex> lk(this->waitingMutex);
-  // Receivers that are still full: what follows for them must wait too.
-  std::unordered_set<std::string> full;
-  for (auto it = this->waiting.begin(); it != this->waiting.end();)
+  std::vector<std::shared_ptr<UdsPeer>> all;
   {
-    const std::string path = it->dest.addr.sun_path;
-    if (full.count(path) || IsFull(Send(*it)))
-    {
-      full.insert(path);
-      ++it;
-    }
-    else
-    {
-      it = this->waiting.erase(it);
-    }
+    std::lock_guard<std::mutex> lk(this->peersMutex);
+    for (const auto &[process, peer] : this->peers)
+      all.push_back(peer);
   }
-  return this->waiting.empty();
+  bool done = true;
+  for (const auto &peer : all)
+  {
+    std::lock_guard<std::mutex> lk(peer->mutex);
+    while (!peer->waiting.empty() &&
+           !IsFull(TrySend(peer->fd, peer->waiting.front())))
+    {
+      peer->waiting.pop_front();
+    }
+    done = done && peer->waiting.empty();
+  }
+  return done;
 }
 
 //////////////////////////////////////////////////
 void UdsTransport::RxLoop()
 {
   epoll_event events[64];
-  rmw_uds::WireHeader hdr;
-  std::vector<uint8_t> payload;
+  std::vector<char> buffer(kMaxInline);
   while (!this->exit)
   {
     const int n = epoll_wait(this->epollFd, events, 64, 200);
@@ -696,47 +697,57 @@ void UdsTransport::RxLoop()
       }
       // One message per socket and round, so that messages of different topics
       // stay close to the order they were sent.
-      const UdsFd memfd(ep->service ? PeekMemfd(ep->fd) : -1);
-      if (rmw_uds::recv_from(ep->fd, hdr, payload))
-        this->Dispatch(hdr.msg_type, payload, memfd.fd);
+      uint8_t kind;
+      struct iovec iov[2] = {
+        {&kind, sizeof(kind)}, {buffer.data(), buffer.size()}};
+      int fd = -1;
+      alignas(cmsghdr) char control[CMSG_SPACE(sizeof(fd))];
+      msghdr m = {};
+      m.msg_iov = iov;
+      m.msg_iovlen = 2;
+      m.msg_control = control;
+      m.msg_controllen = sizeof(control);
+      const ssize_t size =
+        recvmsg(ep->fd, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+      if (size < 1)
+        continue;
+      const cmsghdr *c = CMSG_FIRSTHDR(&m);
+      if (!c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS)
+      {
+        this->Dispatch(kind,
+          {buffer.data(), static_cast<std::size_t>(size) - 1});
+        continue;
+      }
+
+      std::memcpy(&fd, CMSG_DATA(c), sizeof(fd));
+      const UdsBuffer message(fd);
+      if (!message.header || message.header->size > message.capacity)
+        continue;
+      this->Dispatch(kind, {message.Data(), message.header->size});
+      --message.header->readers;
     }
   }
 }
 
 //////////////////////////////////////////////////
-void UdsTransport::Dispatch(uint8_t _kind, std::vector<uint8_t> &_payload,
-  int _memfd)
+void UdsTransport::Dispatch(uint8_t _kind, std::string_view _frame)
 {
-  if (_kind & rmw_uds::SHM_PAYLOAD_FLAG)
-  {
-    _kind &= static_cast<uint8_t>(~rmw_uds::SHM_PAYLOAD_FLAG);
-    // False if the ring already reused the record: the message is lost.
-    if (!(_kind == kTopicMsg ?
-          rmw_uds::shm_fetch_payload(this->readerCache, this->domain,
-            _payload) :
-          ReadMemfd(_memfd, _payload)))
-    {
-      return;
-    }
-  }
-  std::string_view data(reinterpret_cast<const char *>(_payload.data()),
-    _payload.size());
   std::string f[6];
-  if (_kind == kTopicMsg && DecodePrefix(data, f, 2))
+  if (_kind == kTopicMsg && DecodePrefix(_frame, f, 2))
   {
-    this->host->OnMessage(f[0], f[1], data.data(), data.size());
+    this->host->OnMessage(f[0], f[1], _frame.data(), _frame.size());
   }
-  else if (_kind == kRequest && DecodePrefix(data, f, 6))
+  else if (_kind == kRequest && DecodePrefix(_frame, f, 6))
   {
     std::string response;
     const bool result = this->host->OnRequest(
-      {f[0], f[1], f[2], f[3], f[4], std::string(data)}, response);
+      {f[0], f[1], f[2], f[3], f[4], std::string(_frame)}, response);
     this->SendService(f[5], kResponse,
       EncodePrefix({f[0], f[3], f[4], result ? "1" : "0"}) + response);
   }
-  else if (_kind == kResponse && DecodePrefix(data, f, 4))
+  else if (_kind == kResponse && DecodePrefix(_frame, f, 4))
   {
-    this->host->OnResponse(f[0], f[1], f[2], std::string(data), f[3] == "1");
+    this->host->OnResponse(f[0], f[1], f[2], std::string(_frame), f[3] == "1");
   }
 }
 
@@ -763,13 +774,6 @@ void UdsTransport::WatchLoop()
     lastSweep = now;
     // Processes that crashed.
     rmw_uds::registry_cleanup_stale(this->reg);
-    std::lock_guard<std::mutex> lk(this->epMutex);
-    while (!this->oldRings.empty() &&
-           now - this->oldRings.front().first > kOldRingLife)
-    {
-      rmw_uds::shm_writer_close(this->oldRings.front().second);
-      this->oldRings.erase(this->oldRings.begin());
-    }
   }
 }
 
@@ -802,9 +806,16 @@ void UdsTransport::SyncGraph()
     }
   }
   {
-    std::lock_guard<std::mutex> lk(this->sendersMutex);
-    for (auto it = this->senders.begin(); it != this->senders.end();)
-      it = processes.count(it->first) ? std::next(it) : this->senders.erase(it);
+    std::lock_guard<std::mutex> lk(this->peersMutex);
+    for (auto it = this->peers.begin(); it != this->peers.end();)
+    {
+      const auto peer = it->second;
+      std::lock_guard<std::mutex> peerLock(peer->mutex);
+      // One in use can be newer than this list of processes.
+      const bool used = processes.count(it->first) ||
+        peer.use_count() > 2 || !peer->waiting.empty();
+      it = used ? std::next(it) : this->peers.erase(it);
+    }
   }
   this->graph.swap(current);
   for (const auto &entity : current)

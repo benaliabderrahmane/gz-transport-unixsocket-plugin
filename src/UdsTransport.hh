@@ -30,17 +30,18 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
-#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -50,7 +51,6 @@
 
 // rmw_unix_socket_cpp
 #include "registry.hpp"
-#include "shm_transport.hpp"
 #include "types.hpp"
 
 namespace gz_unixsocket
@@ -69,21 +69,54 @@ struct UdsFd
   const int fd;
 };
 
-/// \brief A socket to send to, and the one to send from.
+/// \brief Shared memory for a message that is too large for a datagram. The
+/// sender and the receivers each map it.
+struct UdsBuffer : UdsFd
+{
+  struct Header
+  {
+    /// \brief Receivers that have not finished with the message.
+    std::atomic<uint32_t> readers;
+    uint64_t size;
+  };
+
+  explicit UdsBuffer(int _memfd);
+  ~UdsBuffer();
+  char *Data() const
+  {
+    return reinterpret_cast<char *>(this->header + 1);
+  }
+
+  /// \brief Null on error.
+  Header *header = nullptr;
+  /// \brief Space for a message.
+  std::size_t capacity = 0;
+};
+
+/// \brief A message for one socket.
+struct UdsMsg
+{
+  sockaddr_un addr;
+  uint8_t kind;
+  /// \brief The message, for all its receivers. Null if only buffer has it.
+  std::shared_ptr<const std::string> frame;
+  std::shared_ptr<UdsBuffer> buffer;
+};
+
+/// \brief A process to send to, and the socket to send from: what a process
+/// does not read fills the send buffer, and must only block itself.
+struct UdsPeer : UdsFd
+{
+  using UdsFd::UdsFd;
+  std::mutex mutex;
+  /// \brief What the process has no room for yet.
+  std::deque<UdsMsg> waiting;
+};
+
 struct UdsDest
 {
   sockaddr_un addr;
-  std::shared_ptr<UdsFd> from;
-};
-
-/// \brief A request or a response.
-struct UdsServiceMsg
-{
-  UdsDest dest;
-  rmw_uds::WireHeader hdr;
-  /// \brief Empty if the frame is in the memfd.
-  std::string frame;
-  std::shared_ptr<UdsFd> memfd;
+  std::shared_ptr<UdsPeer> peer;
 };
 
 class UdsTransport;
@@ -100,9 +133,15 @@ struct UdsPublisher : gz::transport::TransportPublisher
   std::string topic;
   int32_t slot = -1;
 
+  /// \brief A buffer that no receiver reads any more, or a new one. Null on
+  /// error.
+  std::shared_ptr<UdsBuffer> FreeBuffer(std::size_t _size);
+
   /// \brief Guards what follows.
   std::mutex mutex;
-  rmw_uds::ShmRingWriter ring;
+  /// \brief Used again because new memory is slow.
+  std::array<std::shared_ptr<UdsBuffer>, 4> buffers;
+  std::size_t nextBuffer = 0;
   /// \brief The receivers, for this registry generation and message type.
   std::vector<UdsDest> dests;
   uint64_t destsGen = UINT64_MAX;
@@ -142,8 +181,6 @@ class UdsTransport : public gz::transport::TransportPlugin
     std::string path;
     uint64_t id = 0;
     int32_t slot = -1;
-    /// \brief True if it receives requests or responses.
-    bool service = false;
   };
   private: using EndpointPtr = std::shared_ptr<Endpoint>;
 
@@ -172,16 +209,19 @@ class UdsTransport : public gz::transport::TransportPlugin
 
   private: UdsDest MakeDest(const std::string &_path);
   private: void RefreshDests(UdsPublisher &_pub, const std::string &_type);
+
+  /// \brief Send a message, now or when the receiver has room for it.
+  /// \return False if it is lost.
+  private: bool Send(UdsPeer &_peer, UdsMsg &_msg);
   private: bool SendService(const std::string &_path, uint8_t _kind,
     std::string _frame);
 
-  /// \brief Send the waiting requests and responses.
-  /// \return True if none is left.
+  /// \brief Send what waits.
+  /// \return True if nothing is left.
   private: bool SendWaiting();
 
   private: void RxLoop();
-  private: void Dispatch(uint8_t _kind, std::vector<uint8_t> &_payload,
-    int _memfd);
+  private: void Dispatch(uint8_t _kind, std::string_view _frame);
   private: void WatchLoop();
   private: void SyncGraph();
   private: void Report(const Entity &_entity, bool _alive);
@@ -197,7 +237,7 @@ class UdsTransport : public gz::transport::TransportPlugin
   private: rmw_uds::RegistryHeader *reg = nullptr;
   private: int epollFd = -1;
 
-  /// \brief Guards the members up to oldRings.
+  /// \brief Guards the members up to services.
   private: std::mutex epMutex;
   private: std::vector<int32_t> ownSlots;
   private: uint64_t nextId = 1;
@@ -206,25 +246,13 @@ class UdsTransport : public gz::transport::TransportPlugin
   private: std::map<std::string, std::map<std::string, EndpointPtr>> topics;
   /// \brief By service and node UUID.
   private: std::map<std::pair<std::string, std::string>, EndpointPtr> services;
-  /// \brief Rings of removed publishers, with the time of removal: a
-  /// subscriber may still have to read their last messages.
-  private: std::vector<std::pair<std::chrono::steady_clock::time_point,
-    rmw_uds::ShmRingWriter>> oldRings;
 
   /// \brief Receives the responses.
   private: EndpointPtr inbox;
   private: EndpointPtr doorbell;
 
-  /// \brief Sockets to send from, by receiving process: what a process does
-  /// not read fills the send buffer, and must only block itself.
-  private: std::mutex sendersMutex;
-  private: std::unordered_map<std::string, std::shared_ptr<UdsFd>> senders;
-
-  private: std::mutex waitingMutex;
-  private: std::list<UdsServiceMsg> waiting;
-
-  /// \brief Only for RxLoop.
-  private: rmw_uds::ShmReaderCache readerCache;
+  private: std::mutex peersMutex;
+  private: std::unordered_map<std::string, std::shared_ptr<UdsPeer>> peers;
 
   /// \brief What the host knows. Only for WatchLoop, after Init().
   private: std::set<Entity> graph;

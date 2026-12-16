@@ -38,10 +38,10 @@ apart, give each one its own number in `GZ_TRANSPORT_UDS_DOMAIN` (default:
 
 - One PC and one user. The plugin does not start if another user already has
   the same domain.
-- A subscriber that reads too slowly loses messages: small ones after 512 in the
-  queue (`net.unix.max_dgram_qlen`), and messages of 128 KB or more much sooner.
-  If 1000 of these are sent without a pause, most are lost. Requests and
-  responses of services wait instead.
+- When a subscriber is too slow, up to 1000 messages wait for its process in the
+  memory of the publisher, as with ZeroMQ. With 4 MB messages that is 4 GB. The
+  next messages are lost, and so is what still waits when the publisher exits.
+  Requests and responses of services have no limit.
 - Messages of one topic arrive in the order they were sent. If the subscriber is
   late, the order between different topics can change.
 - No login or encryption: `GZ_TRANSPORT_USERNAME` and `GZ_TRANSPORT_PASSWORD`

@@ -37,6 +37,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <gz/plugin/Loader.hh>
 
@@ -78,6 +79,8 @@ std::string &gProcess = *new std::string;
 std::mutex gMutex;
 /// \brief Number of messages received, by type and size.
 auto &gMessages = *new std::map<std::string, int>;
+/// \brief Size of each message received, in order.
+auto &gSizes = *new std::vector<std::size_t>;
 /// \brief Number of requests received, by response type.
 auto &gRequests = *new std::map<std::string, int>;
 /// \brief Number of good responses received, by request and size.
@@ -112,6 +115,7 @@ class Host : public TransportHost
   {
     std::lock_guard<std::mutex> lock(gMutex);
     ++gMessages[_type + " " + std::to_string(_size)];
+    gSizes.push_back(_size);
   }
 
   public: bool OnRequest(const TransportRequest &_request,
@@ -306,6 +310,55 @@ void Stalled()
 }
 
 //////////////////////////////////////////////////
+/// \brief Size of message _i. The large ones get smaller, so that each one fits
+/// in the shared memory of those before it.
+std::size_t BurstSize(int _i)
+{
+  return (_i % 2 ? 100000 : 0) + 1000 - _i;
+}
+
+void BurstSubscriber()
+{
+  Start("subscriber");
+  Subscribe();
+  raise(SIGSTOP);
+  CHECK(WaitFor([] { return gSizes.size() == 1000; }));
+  for (int i = 0; i < 1000; ++i)
+    CHECK(gSizes[i] == BurstSize(i));
+
+  raise(SIGSTOP);
+  CHECK(WaitFor([] { return gSizes.size() >= 2000; }));
+  Sleep(500);
+  std::lock_guard<std::mutex> lock(gMutex);
+  CHECK(gSizes.size() < 4000);
+}
+
+/// \brief A subscriber that is stuck for a while gets the next 1000 messages,
+/// large or small, in order. The memory for it has a limit.
+void Burst()
+{
+  const pid_t subscriber = Run("BurstSubscriber");
+  int status;
+  CHECK(waitpid(subscriber, &status, WUNTRACED) == subscriber);
+  Start("publisher");
+  auto pub = Advertise(kTopic);
+  CHECK(WaitEntities(Kind::SUBSCRIBER, 1));
+  for (int i = 0; i < 1000; ++i)
+    CHECK(Publish(*pub, "A", BurstSize(i)));
+  // No file descriptor for each message that waits.
+  const std::filesystem::directory_iterator files("/proc/self/fd");
+  CHECK(std::distance(begin(files), end(files)) < 50);
+
+  kill(subscriber, SIGCONT);
+  CHECK(waitpid(subscriber, &status, WUNTRACED) == subscriber);
+  CHECK(WIFSTOPPED(status));
+  for (int i = 0; i < 3000; ++i)
+    Publish(*pub, "A", 1);
+  kill(subscriber, SIGCONT);
+  CHECK(Succeeds(subscriber));
+}
+
+//////////////////////////////////////////////////
 void BurstServer()
 {
   Start("server");
@@ -410,8 +463,8 @@ void Permissions()
     CHECK((st.st_mode & 0777) == 0600);
     ++files;
   }
-  // The registry and the messages.
-  CHECK(files == 2);
+  // The registry. Messages have no file.
+  CHECK(files == 1);
   CHECK(stat(("/tmp/ros2_uds/" + domain).c_str(), &st) == 0);
   CHECK((st.st_mode & 0777) == 0700);
   pub.reset();
@@ -450,10 +503,12 @@ void OtherUser()
 
 const std::map<std::string, void (*)()> kPrograms = {
   {"BasicPublisher", BasicPublisher}, {"StalledSubscriber", StalledSubscriber},
-  {"GoodSubscriber", GoodSubscriber}, {"BurstServer", BurstServer},
+  {"GoodSubscriber", GoodSubscriber}, {"BurstSubscriber", BurstSubscriber},
+  {"BurstServer", BurstServer},
   {"LargeSubscriber", LargeSubscriber}, {"StoppedServer", StoppedServer},
   {"Server", Server},
-  {"Basic", Basic}, {"Stalled", Stalled}, {"ServiceBurst", ServiceBurst},
+  {"Basic", Basic}, {"Stalled", Stalled}, {"Burst", Burst},
+  {"ServiceBurst", ServiceBurst},
   {"RemovedPublisher", RemovedPublisher}, {"CrashedServer", CrashedServer},
   {"Permissions", Permissions}, {"MustStart", MustStart},
   {"MustNotStart", MustNotStart}, {"OtherUser", OtherUser}};
@@ -469,8 +524,8 @@ int main(int _argc, char **_argv)
 
   bool ok = true;
   for (const char *test :
-    {"Basic", "Stalled", "ServiceBurst", "RemovedPublisher", "CrashedServer",
-      "Permissions", "OtherUser"})
+    {"Basic", "Stalled", "Burst", "ServiceBurst", "RemovedPublisher",
+      "CrashedServer", "Permissions", "OtherUser"})
   {
     if (test == std::string("OtherUser") && geteuid() != 0)
     {
