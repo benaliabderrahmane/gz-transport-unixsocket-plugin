@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Tests of the plugin through its C interface, without gz-transport. Without an
-// argument, runs every case. Each case, and each other process that it needs,
-// is this program started again with a name of kPrograms.
+// Tests of the plugin alone, without gz-transport. Without an argument, runs
+// every case. Each case, and each other process that it needs, is this program
+// started again with a name of kPrograms.
 
 #include <signal.h>
 #include <sys/mman.h>
@@ -32,13 +32,18 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 
+#include <gz/plugin/Loader.hh>
+
 #include "gz/transport/TransportPlugin.hh"
 
-extern "C" const gz_transport_plugin *gz_transport_plugin_get();
+using namespace gz::transport;
+using Kind = TransportEntity::Kind;
 
 /// \brief Replaces the one of libc in this program, to give every PC the send
 /// buffer limit that Linux has by default (net.core.wmem_max).
@@ -66,10 +71,9 @@ namespace
 {
 const char *kTopic = "@/uds_test@/topic";
 const char *kService = "@/uds_test@/service";
-const gz_transport_plugin *gPlugin = nullptr;
-void *gSelf = nullptr;
 
 // Never destroyed: the threads of the plugin use them until the process ends.
+auto &gPlugin = *new std::shared_ptr<TransportPlugin>;
 std::string &gProcess = *new std::string;
 std::mutex gMutex;
 /// \brief Number of messages received, by type and size.
@@ -79,7 +83,7 @@ auto &gRequests = *new std::map<std::string, int>;
 /// \brief Number of good responses received, by request and size.
 auto &gResponses = *new std::map<std::string, int>;
 /// \brief Number of living entities of other processes, by kind.
-auto &gEntities = *new std::map<uint32_t, int>;
+auto &gEntities = *new std::map<Kind, int>;
 
 void Sleep(int _ms)
 {
@@ -101,70 +105,89 @@ bool WaitFor(const std::function<bool()> &_condition)
   return false;
 }
 
-/// \brief Start the plugin in this process.
-void Start(const std::string &_process)
+class Host : public TransportHost
 {
-  static gz_transport_host host = {};
-  gProcess = _process;
-  host.on_message = [](void *, const char *, const char *_type, const void *,
-    size_t _size)
+  public: void OnMessage(const std::string &, const std::string &_type,
+    const char *, std::size_t _size) override
   {
     std::lock_guard<std::mutex> lock(gMutex);
-    ++gMessages[_type + std::string(" ") + std::to_string(_size)];
-  };
-  host.on_request = [](void *, const gz_transport_request *_request)
+    ++gMessages[_type + " " + std::to_string(_size)];
+  }
+
+  public: bool OnRequest(const TransportRequest &_request,
+    std::string &_response) override
   {
-    CHECK(gPlugin->send_response(gSelf, _request, true, _request->data,
-      _request->size));
+    _response = _request.data;
     std::lock_guard<std::mutex> lock(gMutex);
-    ++gRequests[_request->response_type];
-  };
-  host.on_response = [](void *, const char *, const char *, const char *_uuid,
-    bool _result, const void *, size_t _size)
+    ++gRequests[_request.responseType];
+    return true;
+  }
+
+  public: void OnResponse(const std::string &, const std::string &,
+    const std::string &_requestUuid, const std::string &_response,
+    bool _result) override
   {
     std::lock_guard<std::mutex> lock(gMutex);
     if (_result)
-      ++gResponses[_uuid + std::string(" ") + std::to_string(_size)];
-  };
-  host.on_entity = [](void *, const gz_transport_entity *_entity, bool _alive)
+      ++gResponses[_requestUuid + " " + std::to_string(_response.size())];
+  }
+
+  public: void OnEntity(const TransportEntity &_entity, bool _alive) override
   {
     std::lock_guard<std::mutex> lock(gMutex);
-    if (_entity->process_uuid != gProcess)
-      gEntities[_entity->kind] += _alive ? 1 : -1;
-  };
-  gPlugin = gz_transport_plugin_get();
-  CHECK(gPlugin->abi_version == GZ_TRANSPORT_PLUGIN_ABI_VERSION);
-  gSelf = gPlugin->init(_process.c_str(), &host);
-  CHECK(gSelf);
+    if (_entity.processUuid != gProcess)
+      gEntities[_entity.kind] += _alive ? 1 : -1;
+  }
+};
+
+/// \brief Load the plugin as gz-transport does, and start it.
+/// \return What Init() returns.
+bool Init(const std::string &_process)
+{
+  gz::plugin::Loader loader;
+  const auto names = loader.LoadLib(PLUGIN_PATH, true);
+  CHECK(names.size() == 1);
+  gPlugin = loader.Instantiate(*names.begin())
+    ->QueryInterfaceSharedPtr<TransportPlugin>();
+  CHECK(gPlugin);
+  gProcess = _process;
+  return gPlugin->Init(_process, *new Host);
+}
+
+void Start(const std::string &_process)
+{
+  CHECK(Init(_process));
 }
 
 void Subscribe()
 {
-  const char *types[] = {"A"};
-  CHECK(gPlugin->set_subscription(gSelf, kTopic, types, 1));
+  CHECK(gPlugin->Subscribe(kTopic, {"A"}));
 }
 
-void *Advertise(const char *_topic)
+std::unique_ptr<TransportPublisher> Advertise(const char *_topic)
 {
-  void *pub = gPlugin->add_publisher(gSelf, _topic, "A", "node");
+  auto pub = gPlugin->Advertise(_topic, "A", "node");
   CHECK(pub);
   return pub;
 }
 
-bool Publish(void *_pub, const char *_type, const std::string &_data)
+bool Publish(TransportPublisher &_pub, const char *_type, std::size_t _size)
 {
-  return gPlugin->publish(gSelf, _pub, _type, _data.data(), _data.size());
+  return _pub.Publish(_type, _size, [_size](char *_buffer)
+  {
+    std::fill_n(_buffer, _size, 'x');
+    return true;
+  });
 }
 
 bool Request(const char *_responseType, const std::string &_uuid,
   const std::string &_data)
 {
-  const gz_transport_request request{kService, "Req", _responseType, "node",
-    _uuid.c_str(), "", _data.data(), _data.size()};
-  return gPlugin->send_request(gSelf, &request);
+  return gPlugin->SendRequest(
+    {kService, "Req", _responseType, "node", _uuid, _data});
 }
 
-bool WaitEntities(uint32_t _kind, int _count)
+bool WaitEntities(Kind _kind, int _count)
 {
   return WaitFor([=] { return gEntities[_kind] == _count; });
 }
@@ -194,59 +217,54 @@ bool Succeeds(pid_t _pid)
 void BasicPublisher()
 {
   Start("publisher");
-  CHECK(WaitEntities(GZ_TRANSPORT_SUBSCRIBER, 1));
-  CHECK(WaitEntities(GZ_TRANSPORT_SERVICE, 1));
-  void *pub = Advertise(kTopic);
+  CHECK(WaitEntities(Kind::SUBSCRIBER, 1));
+  CHECK(WaitEntities(Kind::SERVICE, 1));
+  const auto pub = Advertise(kTopic);
 
-  const std::string small(10, 'x');
-  const std::string large(1000000, 'x');
-  CHECK(!gPlugin->loan(gSelf, pub, small.size()));
-  CHECK(Publish(pub, "A", small));
-  CHECK(Publish(pub, "B", small));
-  CHECK(Publish(pub, "A", large));
-  void *loan = gPlugin->loan(gSelf, pub, large.size() + 1);
-  CHECK(loan);
-  gPlugin->return_loan(gSelf, pub, loan);
-  loan = gPlugin->loan(gSelf, pub, large.size() + 2);
-  CHECK(loan);
-  CHECK(gPlugin->publish(gSelf, pub, "A", loan, large.size() + 2));
+  for (const std::size_t size : {10, 1000000})
+  {
+    CHECK(Publish(*pub, "A", size));
+    // Nothing is sent if the message cannot be written.
+    CHECK(!pub->Publish("A", size + 1, [](char *) { return false; }));
+    CHECK(Publish(*pub, "A", size + 2));
+  }
+  CHECK(Publish(*pub, "B", 10));
 
   CHECK(Request("Rep", "id", "hello"));
   CHECK(WaitFor([] { return gResponses["id 5"] == 1; }));
   CHECK(!Request("Other", "id", "hello"));
-  gPlugin->remove_publisher(gSelf, pub);
 }
 
-/// \brief Messages, loans, a service, and a forked child.
+/// \brief Messages, a service, and a forked child.
 void Basic()
 {
   Start("subscriber");
   Subscribe();
-  CHECK(gPlugin->advertise_service(gSelf, kService, "Req", "Rep", "node"));
-  void *pub = Advertise("@/uds_test@/own");
+  CHECK(gPlugin->AdvertiseService(kService, "Req", "Rep", "node"));
+  auto pub = Advertise("@/uds_test@/own");
 
   // A forked child that cleans up must not remove the entities of its parent.
   const pid_t child = fork();
   if (child == 0)
   {
-    gPlugin->set_subscription(gSelf, kTopic, nullptr, 0);
-    gPlugin->unadvertise_service(gSelf, kService, "node");
-    gPlugin->remove_publisher(gSelf, pub);
+    gPlugin->Subscribe(kTopic, {});
+    gPlugin->UnadvertiseService(kService, "node");
+    pub.reset();
     std::exit(0);
   }
   CHECK(Succeeds(child));
 
   CHECK(Succeeds(Run("BasicPublisher")));
   CHECK(WaitFor([] { return gMessages["A 1000002"] == 1; }));
-  CHECK(gMessages["A 10"] == 1);
-  CHECK(gMessages["A 1000000"] == 1);
-  CHECK(gMessages.size() == 3);
+  for (const char *message : {"A 10", "A 12", "A 1000000"})
+    CHECK(gMessages[message] == 1);
+  CHECK(gMessages.size() == 4);
 
   // The publisher left.
-  CHECK(WaitEntities(GZ_TRANSPORT_PUBLISHER, 0));
-  gPlugin->remove_publisher(gSelf, pub);
-  gPlugin->unadvertise_service(gSelf, kService, "node");
-  CHECK(gPlugin->set_subscription(gSelf, kTopic, nullptr, 0));
+  CHECK(WaitEntities(Kind::PUBLISHER, 0));
+  pub.reset();
+  gPlugin->UnadvertiseService(kService, "node");
+  CHECK(gPlugin->Subscribe(kTopic, {}));
 }
 
 //////////////////////////////////////////////////
@@ -273,42 +291,45 @@ void Stalled()
   const pid_t good = Run("GoodSubscriber");
 
   Start("publisher");
-  void *pub = Advertise(kTopic);
-  CHECK(WaitEntities(GZ_TRANSPORT_SUBSCRIBER, 2));
+  auto pub = Advertise(kTopic);
+  CHECK(WaitEntities(Kind::SUBSCRIBER, 2));
   // Just below the size that goes through shared memory.
   for (int i = 0; i < 100; ++i)
   {
-    Publish(pub, "A", std::string(60000, 'x'));
+    Publish(*pub, "A", 60000);
     Sleep(10);
   }
   CHECK(Succeeds(good));
   kill(stalled, SIGKILL);
   waitpid(stalled, &status, 0);
-  gPlugin->remove_publisher(gSelf, pub);
+  pub.reset();
 }
 
 //////////////////////////////////////////////////
 void BurstServer()
 {
   Start("server");
-  CHECK(gPlugin->advertise_service(gSelf, kService, "Req", "Rep", "node"));
-  CHECK(WaitFor([] { return gRequests["Rep"] == 330; }));
+  CHECK(gPlugin->AdvertiseService(kService, "Req", "Rep", "node"));
+  CHECK(WaitFor([] { return gRequests["Rep"] == 1530; }));
   // The last responses may still have to be sent.
   Sleep(500);
 }
 
-/// \brief Every request and response of a burst must arrive, large or small.
+/// \brief Every request and response of a burst must arrive, large or small,
+/// even if the server is stuck for a while.
 void ServiceBurst()
 {
   const pid_t server = Run("BurstServer");
   Start("client");
-  CHECK(WaitEntities(GZ_TRANSPORT_SERVICE, 1));
+  CHECK(WaitEntities(Kind::SERVICE, 1));
+  kill(server, SIGSTOP);
   for (int i = 0; i < 30; ++i)
     CHECK(Request("Rep", "large", std::string(100000, 'x')));
-  for (int i = 0; i < 300; ++i)
+  for (int i = 0; i < 1500; ++i)
     CHECK(Request("Rep", "small", "x"));
+  kill(server, SIGCONT);
   CHECK(WaitFor([] { return gResponses["large 100000"] == 30; }));
-  CHECK(WaitFor([] { return gResponses["small 1"] == 300; }));
+  CHECK(WaitFor([] { return gResponses["small 1"] == 1500; }));
   CHECK(Succeeds(server));
 }
 
@@ -326,43 +347,47 @@ void RemovedPublisher()
 {
   const pid_t subscriber = Run("LargeSubscriber");
   Start("publisher");
-  CHECK(WaitEntities(GZ_TRANSPORT_SUBSCRIBER, 1));
+  CHECK(WaitEntities(Kind::SUBSCRIBER, 1));
   for (int i = 0; i < 20; ++i)
   {
-    void *pub = Advertise(kTopic);
-    CHECK(Publish(pub, "A", std::string(200000, 'x')));
-    gPlugin->remove_publisher(gSelf, pub);
+    auto pub = Advertise(kTopic);
+    CHECK(Publish(*pub, "A", 200000));
+    pub.reset();
     Sleep(20);
   }
   CHECK(Succeeds(subscriber));
 }
 
 //////////////////////////////////////////////////
-void TypesClient()
+void StoppedServer()
 {
-  Start("client");
-  CHECK(WaitEntities(GZ_TRANSPORT_SERVICE, 2));
-  CHECK(Request("Rep", "first", "x"));
-  CHECK(Request("Other", "second", "x"));
-  CHECK(WaitFor([]
-  {
-    return gResponses["first 1"] == 1 && gResponses["second 1"] == 1;
-  }));
-  // The server then removes both at once.
-  CHECK(WaitEntities(GZ_TRANSPORT_SERVICE, 0));
+  Start("a");
+  CHECK(gPlugin->AdvertiseService(kService, "Req", "Rep", "node"));
+  raise(SIGSTOP);
 }
 
-/// \brief A node can offer a service with several types.
-void ServiceTypes()
+void Server()
 {
-  Start("server");
-  CHECK(gPlugin->advertise_service(gSelf, kService, "Req", "Rep", "node"));
-  CHECK(gPlugin->advertise_service(gSelf, kService, "Req", "Other", "node"));
-  const pid_t client = Run("TypesClient");
-  CHECK(WaitFor([] { return gRequests["Rep"] && gRequests["Other"]; }));
-  Sleep(200);
-  gPlugin->unadvertise_service(gSelf, kService, "node");
-  CHECK(Succeeds(client));
+  Start("b");
+  CHECK(gPlugin->AdvertiseService(kService, "Req", "Rep", "node"));
+  CHECK(WaitFor([] { return gRequests["Rep"] == 1; }));
+  Sleep(500);
+}
+
+/// \brief A request must go to another process if the first one has crashed.
+void CrashedServer()
+{
+  const pid_t crashed = Run("StoppedServer");
+  int status;
+  CHECK(waitpid(crashed, &status, WUNTRACED) == crashed && WIFSTOPPED(status));
+  const pid_t server = Run("Server");
+  Start("client");
+  CHECK(WaitEntities(Kind::SERVICE, 2));
+  kill(crashed, SIGKILL);
+  CHECK(waitpid(crashed, &status, 0) == crashed);
+  CHECK(Request("Rep", "id", "x"));
+  CHECK(WaitFor([] { return gResponses["id 1"] == 1; }));
+  CHECK(Succeeds(server));
 }
 
 //////////////////////////////////////////////////
@@ -372,8 +397,8 @@ void Permissions()
   const std::string domain = std::getenv("GZ_TRANSPORT_UDS_DOMAIN");
   umask(0);
   Start("publisher");
-  void *pub = Advertise(kTopic);
-  CHECK(Publish(pub, "A", std::string(200000, 'x')));
+  auto pub = Advertise(kTopic);
+  CHECK(Publish(*pub, "A", 200000));
 
   struct stat st;
   int files = 0;
@@ -389,7 +414,7 @@ void Permissions()
   CHECK(files == 2);
   CHECK(stat(("/tmp/ros2_uds/" + domain).c_str(), &st) == 0);
   CHECK((st.st_mode & 0777) == 0700);
-  gPlugin->remove_publisher(gSelf, pub);
+  pub.reset();
 
   // Others may already have opened a registry that they can write to.
   CHECK(chmod(("/dev/shm/ros2_uds_" + domain).c_str(), 0666) == 0);
@@ -404,8 +429,7 @@ void MustStart()
 
 void MustNotStart()
 {
-  gz_transport_host host = {};
-  CHECK(!gz_transport_plugin_get()->init("second", &host));
+  CHECK(!Init("second"));
 }
 
 /// \brief Shared files that another user owns must not be used: they can name
@@ -427,9 +451,10 @@ void OtherUser()
 const std::map<std::string, void (*)()> kPrograms = {
   {"BasicPublisher", BasicPublisher}, {"StalledSubscriber", StalledSubscriber},
   {"GoodSubscriber", GoodSubscriber}, {"BurstServer", BurstServer},
-  {"LargeSubscriber", LargeSubscriber}, {"TypesClient", TypesClient},
+  {"LargeSubscriber", LargeSubscriber}, {"StoppedServer", StoppedServer},
+  {"Server", Server},
   {"Basic", Basic}, {"Stalled", Stalled}, {"ServiceBurst", ServiceBurst},
-  {"RemovedPublisher", RemovedPublisher}, {"ServiceTypes", ServiceTypes},
+  {"RemovedPublisher", RemovedPublisher}, {"CrashedServer", CrashedServer},
   {"Permissions", Permissions}, {"MustStart", MustStart},
   {"MustNotStart", MustNotStart}, {"OtherUser", OtherUser}};
 }  // namespace
@@ -444,7 +469,7 @@ int main(int _argc, char **_argv)
 
   bool ok = true;
   for (const char *test :
-    {"Basic", "Stalled", "ServiceBurst", "RemovedPublisher", "ServiceTypes",
+    {"Basic", "Stalled", "ServiceBurst", "RemovedPublisher", "CrashedServer",
       "Permissions", "OtherUser"})
   {
     if (test == std::string("OtherUser") && geteuid() != 0)

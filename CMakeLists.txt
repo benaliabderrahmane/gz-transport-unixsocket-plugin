@@ -8,9 +8,10 @@ if (NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
-# The only file that the plugin needs from gz-transport.
+# The plugin only needs a header of gz-transport.
 find_path(GZ_TRANSPORT_INCLUDE_DIR gz/transport/TransportPlugin.hh
   PATH_SUFFIXES gz/transport16 REQUIRED)
+find_package(gz-plugin REQUIRED COMPONENTS loader register)
 find_package(Threads REQUIRED)
 
 # These sources compile unmodified. compat/ stands in for the few ROS headers
@@ -22,7 +23,6 @@ if (NOT EXISTS ${RMW_UDS_SRC}/transport.cpp)
 endif()
 
 add_library(gz-transport-unixsocket SHARED
-  src/plugin.cc
   src/UdsTransport.cc
   compat/private_shm_open.cc
   compat/serialization_stubs.cc
@@ -35,12 +35,17 @@ target_include_directories(gz-transport-unixsocket PRIVATE
 # process. shm_open: see compat/private_shm_open.cc.
 target_compile_definitions(gz-transport-unixsocket PRIVATE
   rmw_uds=gz_rmw_uds shm_open=gz_uds_shm_open)
-target_link_libraries(gz-transport-unixsocket PRIVATE Threads::Threads rt)
+target_link_libraries(gz-transport-unixsocket PRIVATE gz-plugin::register
+  Threads::Threads rt)
 install(TARGETS gz-transport-unixsocket LIBRARY DESTINATION lib)
 
 enable_testing()
 add_executable(plugin_test test/plugin_test.cc)
 target_include_directories(plugin_test PRIVATE ${GZ_TRANSPORT_INCLUDE_DIR})
-target_link_libraries(plugin_test PRIVATE gz-transport-unixsocket
-  Threads::Threads)
+target_compile_definitions(plugin_test PRIVATE
+  PLUGIN_PATH="$<TARGET_FILE:gz-transport-unixsocket>")
+target_link_libraries(plugin_test PRIVATE gz-plugin::loader Threads::Threads)
+# The plugin must use the setsockopt() of the test.
+set_target_properties(plugin_test PROPERTIES ENABLE_EXPORTS ON)
+add_dependencies(plugin_test gz-transport-unixsocket)
 add_test(NAME plugin_test COMMAND plugin_test)

@@ -34,6 +34,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -85,61 +86,54 @@ struct UdsServiceMsg
   std::shared_ptr<UdsFd> memfd;
 };
 
-struct UdsPublisher
+class UdsTransport;
+
+struct UdsPublisher : gz::transport::TransportPublisher
 {
+  explicit UdsPublisher(UdsTransport &_transport) : transport(_transport) {}
+  ~UdsPublisher() override;
+
+  bool Publish(const std::string &_type, std::size_t _size,
+    const std::function<bool(char *)> &_write) override;
+
+  UdsTransport &transport;
   std::string topic;
-  std::string msgType;
   int32_t slot = -1;
-  /// \brief What comes before the message in a frame.
-  std::string prefix;
 
   /// \brief Guards what follows.
   std::mutex mutex;
   rmw_uds::ShmRingWriter ring;
-  /// \brief Where the message of the reserved ring record goes, or null.
-  std::atomic<const char *> staged{nullptr};
-  std::size_t stagedLen = 0;
   /// \brief The receivers, for this registry generation and message type.
   std::vector<UdsDest> dests;
   uint64_t destsGen = UINT64_MAX;
   std::string destsType;
 };
 
-/// \brief One instance per process, never destroyed. The functions do what
-/// TransportPlugin.hh says.
-class UdsTransport
+/// \brief One instance per process, never destroyed. TransportPlugin.hh says
+/// what the functions do.
+class UdsTransport : public gz::transport::TransportPlugin
 {
-  public: bool Init(const char *_processUuid, const gz_transport_host *_host);
+  public: bool Init(const std::string &_processUuid,
+    gz::transport::TransportHost &_host) override;
 
-  public: std::unique_ptr<UdsPublisher> AddPublisher(const std::string &_topic,
-    const std::string &_type, const std::string &_nodeUuid);
+  public: std::unique_ptr<gz::transport::TransportPublisher> Advertise(
+    const std::string &_topic, const std::string &_type,
+    const std::string &_nodeUuid) override;
 
-  public: void RemovePublisher(std::unique_ptr<UdsPublisher> _pub);
-
-  /// \brief Reserve a ring record for a large message. The publisher stays
-  /// locked until Publish() or ReturnLoan().
-  /// \return Where the message goes, or null if it is small.
-  public: char *Loan(UdsPublisher &_pub, const std::string &_prefix,
-    std::size_t _size);
-
-  public: void ReturnLoan(UdsPublisher &_pub);
-
-  public: bool Publish(UdsPublisher &_pub, const std::string &_type,
-    const char *_data, std::size_t _size);
-
-  public: bool SetSubscription(const std::string &_topic,
-    const std::set<std::string> &_types);
+  public: bool Subscribe(const std::string &_topic,
+    const std::set<std::string> &_types) override;
 
   public: bool AdvertiseService(const std::string &_service,
-    const std::string &_types, const std::string &_nodeUuid);
+    const std::string &_requestType, const std::string &_responseType,
+    const std::string &_nodeUuid) override;
 
   public: void UnadvertiseService(const std::string &_service,
-    const std::string &_nodeUuid);
+    const std::string &_nodeUuid) override;
 
-  public: bool SendRequest(const gz_transport_request &_request);
+  public: bool SendRequest(
+    const gz::transport::TransportRequest &_request) override;
 
-  public: bool SendResponse(const gz_transport_request &_request, bool _result,
-    const char *_data, std::size_t _size);
+  private: friend UdsPublisher;
 
   /// \brief A socket to receive from, and its registry slot.
   private: struct Endpoint : UdsFd
@@ -153,10 +147,12 @@ class UdsTransport
   };
   private: using EndpointPtr = std::shared_ptr<Endpoint>;
 
-  /// \brief Kind, name, process UUID, node UUID and type. The type of a
-  /// service is "<request type> <response type>".
+  /// \brief Kind, name, process UUID, node UUID, type, and an ID that changes
+  /// if the entity is removed and added again. The type of a service is
+  /// "<request type> <response type>".
   private: using Entity =
-    std::tuple<uint32_t, std::string, std::string, std::string, std::string>;
+    std::tuple<gz::transport::TransportEntity::Kind, std::string, std::string,
+      std::string, std::string, std::string>;
 
   /// \brief False in a forked child: all this belongs to its parent.
   private: bool OwnedByThisProcess() const;
@@ -192,7 +188,7 @@ class UdsTransport
 
   private: pid_t pid = -1;
   private: std::string processUuid;
-  private: const gz_transport_host *host = nullptr;
+  private: gz::transport::TransportHost *host = nullptr;
   private: std::atomic<bool> exit{false};
 
   /// \brief Names the shared files. Far above the ROS domains, to stay apart
@@ -208,9 +204,8 @@ class UdsTransport
   private: std::unordered_map<uint64_t, EndpointPtr> endpoints;
   /// \brief By topic, then by type.
   private: std::map<std::string, std::map<std::string, EndpointPtr>> topics;
-  /// \brief By service and node UUID, then by types.
-  private: std::map<std::pair<std::string, std::string>,
-    std::map<std::string, EndpointPtr>> services;
+  /// \brief By service and node UUID.
+  private: std::map<std::pair<std::string, std::string>, EndpointPtr> services;
   /// \brief Rings of removed publishers, with the time of removal: a
   /// subscriber may still have to read their last messages.
   private: std::vector<std::pair<std::chrono::steady_clock::time_point,

@@ -31,8 +31,12 @@
 #include <thread>
 #include <unordered_set>
 
+#include <gz/plugin/Register.hh>
+
 #include "logging.hpp"
 #include "transport.hpp"
+
+using namespace gz::transport;
 
 namespace gz_unixsocket
 {
@@ -50,9 +54,6 @@ const char kGenericType[] = "google.protobuf.Message";
 // last large messages of a removed publisher. Needs an acknowledgement to do
 // better.
 constexpr std::chrono::seconds kOldRingLife{5};
-
-// Same limit as ZeroMQ's default queues.
-constexpr int kMaxWaitingPerDest = 1000;
 
 /// \brief Start a frame: u16 field count, then each field as u16 length and
 /// bytes. The protobuf message comes after it.
@@ -245,18 +246,24 @@ bool MakePrivate(int _registry, const std::string &_dir)
 }  // namespace
 
 //////////////////////////////////////////////////
-bool UdsTransport::Init(const char *_processUuid,
-  const gz_transport_host *_host)
+bool UdsTransport::Init(const std::string &_processUuid, TransportHost &_host)
 {
   this->pid = getpid();
   this->processUuid = _processUuid;
-  this->host = _host;
+  this->host = &_host;
   if (const char *value = std::getenv("GZ_TRANSPORT_UDS_DOMAIN"))
   {
     char *end = nullptr;
     const auto number = std::strtoull(value, &end, 10);
     if (*value && !*end)
       this->domain = number;
+  }
+
+  if (std::getenv("GZ_TRANSPORT_USERNAME") ||
+      std::getenv("GZ_TRANSPORT_PASSWORD"))
+  {
+    RMW_UDS_LOG_WARN("no login: GZ_TRANSPORT_USERNAME and "
+      "GZ_TRANSPORT_PASSWORD have no effect");
   }
 
   void *registry = nullptr;
@@ -419,29 +426,33 @@ void UdsTransport::CloseEndpoint(const Endpoint &_ep)
 }
 
 //////////////////////////////////////////////////
-std::unique_ptr<UdsPublisher> UdsTransport::AddPublisher(
+std::unique_ptr<TransportPublisher> UdsTransport::Advertise(
   const std::string &_topic, const std::string &_type,
   const std::string &_nodeUuid)
 {
-  auto pub = std::make_unique<UdsPublisher>();
-  pub->topic = _topic;
-  pub->msgType = _type;
-  pub->prefix = EncodePrefix({_topic, _type});
   std::lock_guard<std::mutex> lk(this->epMutex);
-  pub->slot =
+  const int32_t slot =
     this->AddSlot(rmw_uds::ENTRY_PUBLISHER, _topic, _nodeUuid, _type, "");
-  return pub->slot < 0 ? nullptr : std::move(pub);
+  if (slot < 0)
+    return nullptr;
+  auto pub = std::make_unique<UdsPublisher>(*this);
+  pub->topic = _topic;
+  pub->slot = slot;
+  return pub;
 }
 
 //////////////////////////////////////////////////
-void UdsTransport::RemovePublisher(std::unique_ptr<UdsPublisher> _pub)
+UdsPublisher::~UdsPublisher()
 {
-  if (!this->OwnedByThisProcess())
+  if (!this->transport.OwnedByThisProcess())
     return;
-  std::lock_guard<std::mutex> lk(this->epMutex);
-  this->ReleaseSlot(_pub->slot);
-  if (_pub->ring.base)
-    this->oldRings.emplace_back(std::chrono::steady_clock::now(), _pub->ring);
+  std::lock_guard<std::mutex> lk(this->transport.epMutex);
+  this->transport.ReleaseSlot(this->slot);
+  if (this->ring.base)
+  {
+    this->transport.oldRings.emplace_back(
+      std::chrono::steady_clock::now(), this->ring);
+  }
 }
 
 //////////////////////////////////////////////////
@@ -485,82 +496,50 @@ void UdsTransport::RefreshDests(UdsPublisher &_pub, const std::string &_type)
 }
 
 //////////////////////////////////////////////////
-char *UdsTransport::Loan(UdsPublisher &_pub, const std::string &_prefix,
-  std::size_t _size)
+bool UdsPublisher::Publish(const std::string &_type, std::size_t _size,
+  const std::function<bool(char *)> &_write)
 {
-  const std::size_t frameLen = _prefix.size() + _size;
-  if (frameLen < rmw_uds::SHM_PAYLOAD_THRESHOLD)
-    return nullptr;
-  std::unique_lock<std::mutex> lk(_pub.mutex);
-  uint8_t *frame = rmw_uds::shm_stage_reserve(_pub.ring, this->domain,
-    frameLen);
-  if (!frame)
-    return nullptr;
-  std::memcpy(frame, _prefix.data(), _prefix.size());
-  char *data = reinterpret_cast<char *>(frame + _prefix.size());
-  _pub.stagedLen = frameLen;
-  _pub.staged = data;
-  lk.release();
-  return data;
-}
+  std::string frame = EncodePrefix({this->topic, _type});
+  const std::size_t prefixSize = frame.size();
+  const std::size_t frameSize = prefixSize + _size;
+  std::lock_guard<std::mutex> lk(this->mutex);
 
-//////////////////////////////////////////////////
-void UdsTransport::ReturnLoan(UdsPublisher &_pub)
-{
-  rmw_uds::shm_stage_abort(_pub.ring);
-  _pub.staged = nullptr;
-  _pub.mutex.unlock();
-}
-
-//////////////////////////////////////////////////
-bool UdsTransport::Publish(UdsPublisher &_pub, const std::string &_type,
-  const char *_data, std::size_t _size)
-{
-  std::string otherPrefix;
-  if (_type != _pub.msgType)
-    otherPrefix = EncodePrefix({_pub.topic, _type});
-  const std::string &prefix = otherPrefix.empty() ? _pub.prefix : otherPrefix;
-
-  // Only the thread that has the loan can pass its address, so this does not
-  // match the loan of another thread.
-  bool staged = _data && _data == _pub.staged;
-  if (!staged)
+  uint8_t *record = nullptr;
+  if (frameSize >= rmw_uds::SHM_PAYLOAD_THRESHOLD)
   {
-    if (char *loan = this->Loan(_pub, prefix, _size))
-    {
-      std::memcpy(loan, _data, _size);
-      staged = true;
-    }
+    record = rmw_uds::shm_stage_reserve(
+      this->ring, this->transport.domain, frameSize);
   }
-
-  if (staged)
+  if (record)
   {
-    std::lock_guard<std::mutex> lk(_pub.mutex, std::adopt_lock);
-    rmw_uds::ShmPayloadDescriptor desc;
-    const bool ok = rmw_uds::shm_stage_commit(_pub.ring, _pub.stagedLen, desc);
-    _pub.staged = nullptr;
-    if (!ok)
+    std::memcpy(record, frame.data(), prefixSize);
+    if (!_write(reinterpret_cast<char *>(record + prefixSize)))
+    {
+      rmw_uds::shm_stage_abort(this->ring);
       return false;
-    this->RefreshDests(_pub, _type);
+    }
+    rmw_uds::ShmPayloadDescriptor desc;
+    if (!rmw_uds::shm_stage_commit(this->ring, frameSize, desc))
+      return false;
+    this->transport.RefreshDests(*this, _type);
     auto hdr = MakeHeader(kTopicMsg | rmw_uds::SHM_PAYLOAD_FLAG, sizeof(desc));
     struct iovec iov[2] = {{&hdr, sizeof(hdr)}, {&desc, sizeof(desc)}};
-    SendToAll(_pub.dests, iov, 2);
+    SendToAll(this->dests, iov, 2);
     return true;
   }
 
-  std::lock_guard<std::mutex> lk(_pub.mutex);
-  this->RefreshDests(_pub, _type);
-  auto hdr = MakeHeader(kTopicMsg, prefix.size() + _size);
-  struct iovec iov[3] = {
-    {&hdr, sizeof(hdr)},
-    {const_cast<char *>(prefix.data()), prefix.size()},
-    {const_cast<char *>(_data), _size}};
-  SendToAll(_pub.dests, iov, 3);
+  frame.resize(frameSize);
+  if (!_write(frame.data() + prefixSize))
+    return false;
+  this->transport.RefreshDests(*this, _type);
+  auto hdr = MakeHeader(kTopicMsg, frameSize);
+  struct iovec iov[2] = {{&hdr, sizeof(hdr)}, {frame.data(), frameSize}};
+  SendToAll(this->dests, iov, 2);
   return true;
 }
 
 //////////////////////////////////////////////////
-bool UdsTransport::SetSubscription(const std::string &_topic,
+bool UdsTransport::Subscribe(const std::string &_topic,
   const std::set<std::string> &_types)
 {
   if (!this->OwnedByThisProcess())
@@ -595,16 +574,16 @@ bool UdsTransport::SetSubscription(const std::string &_topic,
 
 //////////////////////////////////////////////////
 bool UdsTransport::AdvertiseService(const std::string &_service,
-  const std::string &_types, const std::string &_nodeUuid)
+  const std::string &_requestType, const std::string &_responseType,
+  const std::string &_nodeUuid)
 {
   std::lock_guard<std::mutex> lk(this->epMutex);
-  auto &ep = this->services[{_service, _nodeUuid}][_types];
+  auto ep = this->AddEndpoint("srv", rmw_uds::ENTRY_SERVICE, _service,
+    _nodeUuid, _requestType + " " + _responseType);
   if (!ep)
-  {
-    ep = this->AddEndpoint("srv", rmw_uds::ENTRY_SERVICE, _service, _nodeUuid,
-      _types);
-  }
-  return ep != nullptr;
+    return false;
+  this->services[{_service, _nodeUuid}] = ep;
+  return true;
 }
 
 //////////////////////////////////////////////////
@@ -614,41 +593,31 @@ void UdsTransport::UnadvertiseService(const std::string &_service,
   if (!this->OwnedByThisProcess())
     return;
   std::lock_guard<std::mutex> lk(this->epMutex);
-  for (const auto &[types, ep] : this->services[{_service, _nodeUuid}])
-  {
-    if (ep)
-      this->CloseEndpoint(*ep);
-  }
-  this->services.erase({_service, _nodeUuid});
+  const auto it = this->services.find({_service, _nodeUuid});
+  if (it == this->services.end())
+    return;
+  this->CloseEndpoint(*it->second);
+  this->services.erase(it);
 }
 
 //////////////////////////////////////////////////
-bool UdsTransport::SendRequest(const gz_transport_request &_request)
+bool UdsTransport::SendRequest(const TransportRequest &_request)
 {
-  const std::string types =
-    std::string(_request.request_type) + " " + _request.response_type;
+  const std::string types = _request.requestType + " " + _request.responseType;
   for (const auto &s : rmw_uds::registry_query(this->reg,
-         rmw_uds::ENTRY_SERVICE, _request.service, nullptr, nullptr))
+         rmw_uds::ENTRY_SERVICE, _request.service.c_str(), nullptr, nullptr))
   {
-    if (s.type_name != types)
-      continue;
-    std::string frame = EncodePrefix({_request.service, this->inbox->path,
-      _request.node_uuid, _request.request_uuid, _request.request_type,
-      _request.response_type});
-    frame.append(static_cast<const char *>(_request.data), _request.size);
-    return this->SendService(s.socket_path, kRequest, std::move(frame));
+    // The next one if this one has just crashed.
+    if (s.type_name == types && s.node_namespace != this->processUuid &&
+        this->SendService(s.socket_path, kRequest,
+          EncodePrefix({_request.service, _request.requestType,
+            _request.responseType, _request.nodeUuid, _request.requestUuid,
+            this->inbox->path}) + _request.data))
+    {
+      return true;
+    }
   }
   return false;
-}
-
-//////////////////////////////////////////////////
-bool UdsTransport::SendResponse(const gz_transport_request &_request,
-  bool _result, const char *_data, std::size_t _size)
-{
-  std::string frame = EncodePrefix({_request.service, _request.node_uuid,
-    _request.request_uuid, _result ? "1" : "0"});
-  frame.append(_data, _size);
-  return this->SendService(_request.reply_to, kResponse, std::move(frame));
 }
 
 //////////////////////////////////////////////////
@@ -667,17 +636,17 @@ bool UdsTransport::SendService(const std::string &_path, uint8_t _kind,
 
   std::lock_guard<std::mutex> lk(this->waitingMutex);
   // Behind the ones that already wait for this receiver.
-  const auto before = std::count_if(this->waiting.begin(), this->waiting.end(),
+  const bool wait = std::any_of(this->waiting.begin(), this->waiting.end(),
     [&_path](const UdsServiceMsg &_m)
     {
       return _path == _m.dest.addr.sun_path;
     });
-  const int err = before ? EAGAIN : Send(msg);
+  const int err = wait ? EAGAIN : Send(msg);
   if (!err)
     return true;
   if (IsGone(err))
     return false;
-  if (!IsFull(err) || before >= kMaxWaitingPerDest)
+  if (!IsFull(err))
   {
     RMW_UDS_LOG_WARN_THROTTLE(1000, "service send to '%s' failed: %s",
       _path.c_str(), std::strerror(err));
@@ -760,23 +729,21 @@ void UdsTransport::Dispatch(uint8_t _kind, std::vector<uint8_t> &_payload,
   std::string_view data(reinterpret_cast<const char *>(_payload.data()),
     _payload.size());
   std::string f[6];
-  void *context = this->host->context;
   if (_kind == kTopicMsg && DecodePrefix(data, f, 2))
   {
-    this->host->on_message(context, f[0].c_str(), f[1].c_str(), data.data(),
-      data.size());
+    this->host->OnMessage(f[0], f[1], data.data(), data.size());
   }
   else if (_kind == kRequest && DecodePrefix(data, f, 6))
   {
-    const gz_transport_request request{f[0].c_str(), f[4].c_str(),
-      f[5].c_str(), f[2].c_str(), f[3].c_str(), f[1].c_str(), data.data(),
-      data.size()};
-    this->host->on_request(context, &request);
+    std::string response;
+    const bool result = this->host->OnRequest(
+      {f[0], f[1], f[2], f[3], f[4], std::string(data)}, response);
+    this->SendService(f[5], kResponse,
+      EncodePrefix({f[0], f[3], f[4], result ? "1" : "0"}) + response);
   }
   else if (_kind == kResponse && DecodePrefix(data, f, 4))
   {
-    this->host->on_response(context, f[0].c_str(), f[1].c_str(), f[2].c_str(),
-      f[3] == "1", data.data(), data.size());
+    this->host->OnResponse(f[0], f[1], f[2], std::string(data), f[3] == "1");
   }
 }
 
@@ -827,18 +794,18 @@ void UdsTransport::SyncGraph()
   {
     if (!r.socket_path.empty())
       processes.insert(ProcessOf(r.socket_path));
-    uint32_t kind = GZ_TRANSPORT_PUBLISHER;
+    auto kind = TransportEntity::Kind::PUBLISHER;
     if (r.type == rmw_uds::ENTRY_SUBSCRIPTION)
-      kind = GZ_TRANSPORT_SUBSCRIBER;
+      kind = TransportEntity::Kind::SUBSCRIBER;
     else if (r.type == rmw_uds::ENTRY_SERVICE)
-      kind = GZ_TRANSPORT_SERVICE;
+      kind = TransportEntity::Kind::SERVICE;
     else if (r.type != rmw_uds::ENTRY_PUBLISHER)
       continue;
     // The names of gz-transport are "@<partition>@<topic>".
     if (!r.topic_name.empty() && r.topic_name[0] == '@')
     {
       current.emplace(kind, r.topic_name, r.node_namespace, r.node_name,
-        r.type_name);
+        r.type_name, std::string(r.gid, r.gid + sizeof(r.gid)));
     }
   }
   {
@@ -862,22 +829,16 @@ void UdsTransport::SyncGraph()
 //////////////////////////////////////////////////
 void UdsTransport::Report(const Entity &_entity, bool _alive)
 {
-  const auto &[kind, name, process, node, types] = _entity;
-  std::string type = types;
-  std::string responseType;
-  const auto space = types.find(' ');
-  if (kind == GZ_TRANSPORT_SERVICE && space != std::string::npos)
+  const auto &[kind, name, process, node, types, id] = _entity;
+  TransportEntity entity{kind, name, process, node, types, ""};
+  if (kind == TransportEntity::Kind::SERVICE)
   {
-    type = types.substr(0, space);
-    responseType = types.substr(space + 1);
+    const auto space = types.find(' ');
+    entity.type = types.substr(0, space);
+    entity.responseType = types.substr(space + 1);
   }
-  gz_transport_entity entity{};
-  entity.kind = static_cast<decltype(entity.kind)>(kind);
-  entity.name = name.c_str();
-  entity.process_uuid = process.c_str();
-  entity.node_uuid = node.c_str();
-  entity.type = type.c_str();
-  entity.response_type = responseType.c_str();
-  this->host->on_entity(this->host->context, &entity, _alive);
+  this->host->OnEntity(entity, _alive);
 }
 }  // namespace gz_unixsocket
+
+GZ_ADD_PLUGIN(gz_unixsocket::UdsTransport, TransportPlugin)

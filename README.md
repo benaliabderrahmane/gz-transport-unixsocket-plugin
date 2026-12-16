@@ -10,7 +10,8 @@ shared memory, without the network. It is built on
 Gazebo Transport must be able to load plugins. For now, only the
 [`plugin-loader`](https://github.com/benaliabderrahmane/gz-transport/tree/plugin-loader)
 branch of this fork can. Build and install it first, then compile the programs
-that use it (Gazebo for example) once against it.
+that use it (Gazebo for example) once against it. The plugin also needs
+[Gazebo Plugin](https://github.com/gazebosim/gz-plugin), as that branch does.
 
 ## Build
 
@@ -39,8 +40,11 @@ apart, give each one its own number in `GZ_TRANSPORT_UDS_DOMAIN` (default:
   the same domain.
 - A subscriber that reads too slowly loses messages. Requests and responses of
   services wait instead.
-- No login or encryption. Its files are private to your user, but every program
-  that you run can read and send messages.
+- Messages of one topic arrive in the order they were sent. If the subscriber is
+  late, the order between different topics can change.
+- No login or encryption: `GZ_TRANSPORT_USERNAME` and `GZ_TRANSPORT_PASSWORD`
+  have no effect. Its files are private to your user, but every program that you
+  run can read and send messages.
 
 ## Test
 
