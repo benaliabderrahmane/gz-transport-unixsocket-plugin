@@ -38,8 +38,10 @@ apart, give each one its own number in `GZ_TRANSPORT_UDS_DOMAIN` (default:
 
 - One PC and one user. The plugin does not start if another user already has
   the same domain.
-- A subscriber that reads too slowly loses messages. Requests and responses of
-  services wait instead.
+- A subscriber that reads too slowly loses messages: small ones after 512 in the
+  queue (`net.unix.max_dgram_qlen`), and messages of 128 KB or more much sooner.
+  If 1000 of these are sent without a pause, most are lost. Requests and
+  responses of services wait instead.
 - Messages of one topic arrive in the order they were sent. If the subscriber is
   late, the order between different topics can change.
 - No login or encryption: `GZ_TRANSPORT_USERNAME` and `GZ_TRANSPORT_PASSWORD`
