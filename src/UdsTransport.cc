@@ -259,13 +259,6 @@ bool UdsTransport::Init(const std::string &_processUuid, TransportHost &_host)
       this->domain = number;
   }
 
-  if (std::getenv("GZ_TRANSPORT_USERNAME") ||
-      std::getenv("GZ_TRANSPORT_PASSWORD"))
-  {
-    RMW_UDS_LOG_WARN("no login: GZ_TRANSPORT_USERNAME and "
-      "GZ_TRANSPORT_PASSWORD have no effect");
-  }
-
   void *registry = nullptr;
   std::size_t size = 0;
   const int fd = rmw_uds::registry_open(this->domain, &registry, &size);
