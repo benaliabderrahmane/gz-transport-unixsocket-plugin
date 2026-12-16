@@ -224,15 +224,16 @@ int PeekMemfd(int _socket)
 }
 
 /// \brief Keep other users out of the registry and of the socket folder.
-/// \return False if one of them can change these: the registry has the paths
-/// of sockets to delete, which could then be any file of this user.
+/// \return False if one of them can change these, or may have opened the
+/// registry when it could: it has the paths of sockets to delete, which could
+/// then be any file of this user.
 bool MakePrivate(int _registry, const std::string &_dir)
 {
   const uid_t me = geteuid();
   const std::string top = _dir.substr(0, _dir.rfind('/'));
   struct stat st;
   return fstat(_registry, &st) == 0 && st.st_uid == me &&
-    fchmod(_registry, 0600) == 0 &&
+    !(st.st_mode & 022) && fchmod(_registry, 0600) == 0 &&
     // Other users can have sockets in the top folder, but not move ours.
     lstat(top.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
     (st.st_uid == me || st.st_uid == 0) &&
@@ -269,8 +270,9 @@ bool UdsTransport::Init(const char *_processUuid,
   }
   if (!MakePrivate(fd, rmw_uds::ensure_socket_dir(this->domain)))
   {
-    RMW_UDS_LOG_ERROR("another user can change /dev/shm/ros2_uds_%zu or "
-      "/tmp/ros2_uds/%zu", this->domain, this->domain);
+    RMW_UDS_LOG_ERROR("other users can change /dev/shm/ros2_uds_%zu or "
+      "/tmp/ros2_uds/%zu: delete them when no process uses them, or set "
+      "another GZ_TRANSPORT_UDS_DOMAIN", this->domain, this->domain);
     return false;
   }
   this->reg = rmw_uds::registry_header(registry);

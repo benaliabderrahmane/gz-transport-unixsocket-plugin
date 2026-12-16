@@ -24,15 +24,17 @@ endif()
 add_library(gz-transport-unixsocket SHARED
   src/plugin.cc
   src/UdsTransport.cc
+  compat/private_shm_open.cc
   compat/serialization_stubs.cc
   ${RMW_UDS_SRC}/registry.cpp
   ${RMW_UDS_SRC}/shm_transport.cpp
   ${RMW_UDS_SRC}/transport.cpp)
 target_include_directories(gz-transport-unixsocket PRIVATE
   ${GZ_TRANSPORT_INCLUDE_DIR} ${RMW_UDS_SRC} compat)
-# Another name than in rmw_unix_socket_cpp, which can be in the same process.
+# rmw_uds: another name than in rmw_unix_socket_cpp, which can be in the same
+# process. shm_open: see compat/private_shm_open.cc.
 target_compile_definitions(gz-transport-unixsocket PRIVATE
-  rmw_uds=gz_rmw_uds)
+  rmw_uds=gz_rmw_uds shm_open=gz_uds_shm_open)
 target_link_libraries(gz-transport-unixsocket PRIVATE Threads::Threads rt)
 install(TARGETS gz-transport-unixsocket LIBRARY DESTINATION lib)
 

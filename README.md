@@ -39,8 +39,8 @@ apart, give each one its own number in `GZ_TRANSPORT_UDS_DOMAIN` (default:
   the same domain.
 - A subscriber that reads too slowly loses messages. Requests and responses of
   services wait instead.
-- Other users of the PC can read topic messages of 64 KiB and more. Do not use
-  it on a PC that you share with users you do not trust.
+- No login or encryption. Its files are private to your user, but every program
+  that you run can read and send messages.
 
 ## Test
 

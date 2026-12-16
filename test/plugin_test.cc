@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -365,6 +366,37 @@ void ServiceTypes()
 }
 
 //////////////////////////////////////////////////
+/// \brief The shared files must be private, whatever the umask is.
+void Permissions()
+{
+  const std::string domain = std::getenv("GZ_TRANSPORT_UDS_DOMAIN");
+  umask(0);
+  Start("publisher");
+  void *pub = Advertise(kTopic);
+  CHECK(Publish(pub, "A", std::string(200000, 'x')));
+
+  struct stat st;
+  int files = 0;
+  for (const auto &file : std::filesystem::directory_iterator("/dev/shm"))
+  {
+    if (file.path().string().find("_" + domain) == std::string::npos)
+      continue;
+    CHECK(stat(file.path().c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777) == 0600);
+    ++files;
+  }
+  // The registry and the messages.
+  CHECK(files == 2);
+  CHECK(stat(("/tmp/ros2_uds/" + domain).c_str(), &st) == 0);
+  CHECK((st.st_mode & 0777) == 0700);
+  gPlugin->remove_publisher(gSelf, pub);
+
+  // Others may already have opened a registry that they can write to.
+  CHECK(chmod(("/dev/shm/ros2_uds_" + domain).c_str(), 0666) == 0);
+  CHECK(Succeeds(Run("MustNotStart")));
+}
+
+//////////////////////////////////////////////////
 void MustStart()
 {
   Start("first");
@@ -390,9 +422,6 @@ void OtherUser()
     CHECK(Succeeds(Run("MustNotStart")));
     CHECK(chown(path.c_str(), 0, 0) == 0);
   }
-  struct stat st;
-  CHECK(stat(registry.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
-  CHECK(stat(sockets.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700);
 }
 
 const std::map<std::string, void (*)()> kPrograms = {
@@ -401,8 +430,8 @@ const std::map<std::string, void (*)()> kPrograms = {
   {"LargeSubscriber", LargeSubscriber}, {"TypesClient", TypesClient},
   {"Basic", Basic}, {"Stalled", Stalled}, {"ServiceBurst", ServiceBurst},
   {"RemovedPublisher", RemovedPublisher}, {"ServiceTypes", ServiceTypes},
-  {"MustStart", MustStart}, {"MustNotStart", MustNotStart},
-  {"OtherUser", OtherUser}};
+  {"Permissions", Permissions}, {"MustStart", MustStart},
+  {"MustNotStart", MustNotStart}, {"OtherUser", OtherUser}};
 }  // namespace
 
 int main(int _argc, char **_argv)
@@ -416,7 +445,7 @@ int main(int _argc, char **_argv)
   bool ok = true;
   for (const char *test :
     {"Basic", "Stalled", "ServiceBurst", "RemovedPublisher", "ServiceTypes",
-      "OtherUser"})
+      "Permissions", "OtherUser"})
   {
     if (test == std::string("OtherUser") && geteuid() != 0)
     {
